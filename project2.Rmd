@@ -1,0 +1,916 @@
+---
+title: 'Project 2: Predicting Beverage pH at ABC Beverage'
+author: "Umais Siddiqui, David Greer, Pascal Tafo and Jonathan Cruz"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+    df_print: paged
+  pdf_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 9, fig.height = 4.8, fig.align = "center")
+
+suppressPackageStartupMessages({
+  library(readxl)
+  library(writexl)
+  library(openxlsx2)
+  library(dplyr)
+  library(tidyr)
+  library(ggplot2)
+  library(caret)
+  library(doParallel)
+  library(knitr)
+  library(kableExtra)
+  library(corrplot)
+  library(patchwork)
+  library(gbm)
+  library(Cubist)
+  library(ranger)
+  library(earth)
+})
+
+theme_set(theme_minimal(base_size = 12) +
+            theme(plot.title = element_text(face = "bold"),
+                  panel.grid.minor = element_blank()))
+pal <- c("#1F4E79", "#C55A11", "#2E8B57", "#7F7F7F", "#8E44AD")
+
+# Parallel back end. Resampling is the slow part of this project, so we
+# spread the folds over the cores we have, leaving two free.
+n_cores <- max(1, parallel::detectCores() - 2)
+cl <- makeCluster(n_cores)
+registerDoParallel(cl)
+```
+
+### RPubs URL: *to be added after publishing* (https://rpubs.com/umaisabdullah/DATA624_Project2)
+
+# Introduction and Team Plan
+
+Our boss at ABC Beverage asked for two things. New regulations require the company to
+show that it understands its manufacturing process and that it can predict the **pH** of
+a finished batch from the settings and measurements taken along the line. We were given
+a historical data set of 2,571 production runs (`TrainingData.xlsx`) and a second file of
+267 runs where the pH column is blank (`TestData.xlsx`). The deliverables are this
+technical report, a plain language report for leadership, and an Excel file with our pH
+predictions for the 267 runs.
+
+We worked on this as a team of four, and we deliberately split the modeling so that each
+of us owned a different family of methods. That let us compare approaches that think
+about the data in very different ways rather than tuning one idea four times. The split
+looked like this.
+
+| Team member | Main responsibility |
+|:--|:----------------------------|
+| Umais Siddiqui | Data audit, missing value strategy, pipeline design, holdout scheme, Excel deliverable |
+| David Greer | Linear family: ordinary least squares, partial least squares, elastic net; residual diagnostics |
+| Pascal Tafo | Non linear family: MARS, support vector machine, k nearest neighbors, neural network |
+| Jonathan Cruz | Tree and rule family: CART, random forest, gradient boosting, Cubist; variable importance and partial dependence |
+
+All four of us reviewed every section, argued about the selection criteria together (the
+discussion is summarized in the section on choosing the final model), and agreed on the
+final recommendation before anything was written to Excel.
+
+## What this report covers
+
+1. A data audit: what is missing, what looks odd, and what we decided to do about it.
+2. Exploratory analysis of pH and its candidate predictors.
+3. Eleven candidate models from five model families, all tuned with the same resampling folds so they are fairly comparable.
+4. A held out check of every model, a simple ensemble, and a documented choice of the final approach.
+5. Which process factors matter most and how pH responds to them.
+6. Predictions for the 267 test runs, written to Excel.
+
+# Data
+
+```{r load}
+raw_train <- as.data.frame(read_excel("TrainingData.xlsx"))
+raw_test  <- as.data.frame(read_excel("TestData.xlsx"))
+
+# R friendly column names (spaces become dots). The meaning is unchanged.
+names(raw_train) <- make.names(names(raw_train))
+names(raw_test)  <- make.names(names(raw_test))
+
+stopifnot(identical(names(raw_train), names(raw_test)))
+dims <- data.frame(File = c("TrainingData.xlsx", "TestData.xlsx"),
+                   Rows = c(nrow(raw_train), nrow(raw_test)),
+                   Columns = c(ncol(raw_train), ncol(raw_test)),
+                   `Rows with pH` = c(sum(!is.na(raw_train$PH)), sum(!is.na(raw_test$PH))),
+                   check.names = FALSE)
+kable(dims, format.args = list(big.mark = ",")) %>% kable_styling(full_width = FALSE)
+```
+
+Each row is one production run. There is one categorical predictor, `Brand.Code` (four
+brands, A to D), and 31 numeric process measurements covering carbonation, filler
+settings, pressures, temperatures, flow rates and sugar related readings. `PH` is the
+response. Every pH value in the test file is blank, which is exactly what we are asked to
+fill in.
+
+## Missing values
+
+Our first step, led by Umais, was to count what is missing before touching any model.
+
+```{r missing}
+miss_tbl <- data.frame(
+  Variable = names(raw_train),
+  Train = colSums(is.na(raw_train)),
+  Test  = colSums(is.na(raw_test))
+) %>%
+  mutate(Train_pct = round(100 * Train / nrow(raw_train), 1),
+         Test_pct  = round(100 * Test / nrow(raw_test), 1)) %>%
+  filter(Train > 0 | Test > 0) %>%
+  arrange(desc(Train))
+
+ggplot(miss_tbl %>% filter(Variable != "PH"),
+       aes(x = reorder(Variable, Train_pct), y = Train_pct)) +
+  geom_col(fill = pal[1]) +
+  coord_flip() +
+  labs(title = "Share of training rows with a missing value",
+       x = NULL, y = "Percent of rows")
+```
+
+```{r missing-table}
+kable(miss_tbl %>% filter(Variable %in% c("MFR", "Brand.Code", "Filler.Speed", "PC.Volume", "PSC.CO2", "PH")),
+      col.names = c("Variable", "Train n", "Test n", "Train %", "Test %"),
+      caption = "Largest gaps (full list is plotted above)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+Three things stand out.
+
+* **`MFR` is the worst column**, missing in about 8 percent of training rows and about 12 percent of test rows. Everything else is under 5 percent.
+* **`Brand.Code` is missing in 120 training rows.** Because brand is a business category and not a measurement, we did not want to guess it. We keep these rows and give them their own level called "Unknown". If missing brand turns out to carry information (for example, a particular line that does not log its brand) the models can use it, and if not it costs us nothing.
+* **Only 4 training rows have no pH.** A row without the response cannot teach a model anything, so we drop those four and keep 2,567 rows.
+
+The imputation of the numeric gaps is done inside each resampling fold (details below),
+not on the whole data set up front. Imputing before resampling would let information from
+the validation folds leak into training and would make every score look slightly better
+than it should.
+
+## Zeros, negative values and near constant columns
+
+Pascal pointed out that several columns look like they have a floor or a switch hidden in
+them, so we checked for that explicitly.
+
+```{r zeros}
+num_cols <- names(raw_train)[sapply(raw_train, is.numeric)]
+zero_tbl <- data.frame(
+  Variable = num_cols,
+  `Pct exactly zero` = round(100 * sapply(raw_train[num_cols], function(x) mean(x == 0, na.rm = TRUE)), 1),
+  `Pct negative`     = round(100 * sapply(raw_train[num_cols], function(x) mean(x < 0, na.rm = TRUE)), 1),
+  `Unique values`    = sapply(raw_train[num_cols], function(x) length(unique(x))),
+  check.names = FALSE, row.names = NULL
+) %>% filter(`Pct exactly zero` > 5 | `Pct negative` > 5 | `Unique values` < 30)
+kable(zero_tbl) %>% kable_styling(full_width = FALSE)
+```
+
+* `Hyd.Pressure1`, `Hyd.Pressure2` and `Hyd.Pressure3` are exactly zero in roughly 30 percent of runs. That looks like a hydraulic circuit that is simply not in use for some runs, not a real pressure of zero.
+* `Mnf.Flow` is the most unusual. A large block of runs sit at almost exactly minus 100, with the rest spread from near zero to over 200. We plot it next.
+
+```{r mnf}
+ggplot(raw_train, aes(Mnf.Flow)) +
+  geom_histogram(bins = 60, fill = pal[1], colour = "white") +
+  labs(title = "Mnf.Flow has two distinct regimes",
+       subtitle = "A spike at about -100 and a broad second group above zero",
+       x = "Mnf.Flow", y = "Runs")
+mnf_off_share <- mean(raw_train$Mnf.Flow < 0, na.rm = TRUE)
+```
+
+About `r round(100*mnf_off_share)` percent of runs sit in the negative group. A negative
+flow is not physically sensible, so we read this as a sentinel code, a reading the
+instrument reports when the flow is switched off or not measured. We kept the raw number
+and **added an indicator column `MnfFlowOff`** (1 if `Mnf.Flow` is negative) so that
+models which assume smooth, linear effects can still see the two regimes as separate. Tree
+based models do not need the help, but it does no harm.
+
+# Exploratory Analysis
+
+## The response
+
+```{r ph-dist}
+train <- raw_train[!is.na(raw_train$PH), ]
+p1 <- ggplot(train, aes(PH)) +
+  geom_histogram(bins = 40, fill = pal[1], colour = "white") +
+  labs(title = "Distribution of pH", x = "pH", y = "Runs")
+p2 <- ggplot(train, aes(sample = PH)) + stat_qq(colour = pal[1], alpha = .5) +
+  stat_qq_line(colour = pal[2]) + labs(title = "Normal Q-Q plot of pH", x = "Theoretical", y = "Observed")
+p1 + p2
+ph_sum <- summary(train$PH)
+```
+
+pH ranges from `r ph_sum["Min."]` to `r ph_sum["Max."]` with a median of `r ph_sum["Median"]`.
+The bulk of the distribution is tight and roughly symmetric, with a slightly heavier lower
+tail. That tight spread is worth remembering later. When almost all of the variation is
+within about plus or minus 0.3 pH units, an error of 0.1 is not small.
+
+## pH by brand
+
+```{r brand}
+train$Brand.Code[is.na(train$Brand.Code)] <- "Unknown"
+ggplot(train, aes(Brand.Code, PH, fill = Brand.Code)) +
+  geom_boxplot(alpha = .8, show.legend = FALSE) +
+  scale_fill_manual(values = pal) +
+  labs(title = "pH by brand", x = "Brand code", y = "pH")
+aov_brand <- summary(aov(PH ~ Brand.Code, data = train))
+brand_means <- train %>% group_by(Brand.Code) %>%
+  summarise(Runs = n(), `Mean pH` = round(mean(PH), 3), `SD` = round(sd(PH), 3))
+kable(brand_means) %>% kable_styling(full_width = FALSE)
+```
+
+Brand C runs about 0.19 pH units lower than brand D, and a one way ANOVA says the
+difference between brands is clearly real (p = `r format.pval(aov_brand[[1]][["Pr(>F)"]][1], digits = 2)`).
+The brand gaps are small next to the run to run spread inside each brand, so brand alone
+is not going to be an adequate predictor, but it belongs in the model.
+
+## Which numeric variables move with pH?
+
+```{r corr-bar}
+num_pred <- setdiff(num_cols, "PH")
+cor_ph <- sapply(train[num_pred], function(x) cor(x, train$PH, use = "pairwise.complete.obs"))
+cor_df <- data.frame(Variable = names(cor_ph), r = cor_ph) %>% arrange(desc(abs(r)))
+ggplot(cor_df[1:15, ], aes(reorder(Variable, abs(r)), r, fill = r > 0)) +
+  geom_col(show.legend = FALSE) + coord_flip() +
+  scale_fill_manual(values = c(pal[2], pal[1])) +
+  labs(title = "Fifteen strongest linear correlations with pH",
+       x = NULL, y = "Pearson correlation")
+```
+
+No single variable has a strong linear relationship with pH. The largest are `Mnf.Flow`
+(about -0.45), `Bowl.Setpoint`, `Filler.Level`, `Usage.cont`, `Pressure.Setpoint` and
+`Hyd.Pressure3` (all in the neighborhood of 0.2 to 0.35 in absolute value). That is a
+hint, not a conclusion: weak linear correlation usually means either that many factors
+share the work or that the relationships are curved or conditional. We test which of those
+it is by comparing linear and non linear models later.
+
+```{r scatter}
+top6 <- c("Mnf.Flow", "Bowl.Setpoint", "Filler.Level", "Usage.cont", "Pressure.Setpoint", "Pressure.Vacuum")
+train %>%
+  select(PH, all_of(top6)) %>%
+  pivot_longer(-PH, names_to = "Variable", values_to = "Value") %>%
+  ggplot(aes(Value, PH)) +
+  geom_point(alpha = .15, colour = pal[1], size = .8) +
+  geom_smooth(method = "loess", se = FALSE, colour = pal[2], formula = y ~ x) +
+  facet_wrap(~ Variable, scales = "free_x") +
+  labs(title = "pH against six leading candidates, with a loess smoother", x = NULL, y = "pH")
+```
+
+Several of these panels are visibly not straight lines. `Mnf.Flow` shows the two regimes
+described earlier, and `Bowl.Setpoint` and `Pressure.Setpoint` take only a handful of
+distinct values, behaving more like categories than continuous measurements. These are the
+patterns that tree and rule based models handle naturally and that a plain linear model will
+miss.
+
+## Collinearity
+
+```{r corrplot, fig.height=7.5, fig.width=7.5}
+cm <- cor(train[num_pred], use = "pairwise.complete.obs")
+corrplot(cm, method = "color", type = "lower", order = "hclust",
+         tl.cex = .6, tl.col = "black", col = colorRampPalette(c(pal[2], "white", pal[1]))(200))
+```
+
+The correlation plot shows a few tight clusters. The sugar and density readings (`Balling`,
+`Balling.Lvl`, `Density`, `Alch.Rel`, `Carb.Rel`) move almost together, and so do the
+carbonation pressure and temperature readings and the filler pressure/level readings. For
+a linear model, clusters like this inflate coefficient variance. For trees they only split
+importance among near duplicates. We handle this differently for each family, as set out
+below.
+
+```{r skew}
+sk <- sapply(train[num_pred], function(x) e1071::skewness(x, na.rm = TRUE))
+sk_tbl <- data.frame(Variable = names(sk), Skewness = round(sk, 2), row.names = NULL) %>%
+  arrange(desc(abs(Skewness))) %>% head(8)
+kable(sk_tbl, caption = "Most skewed predictors") %>% kable_styling(full_width = FALSE)
+```
+
+A few variables (for example `Mnf.Flow`, `Filler.Speed` and `Oxygen.Filler`) are strongly
+skewed or have long tails. We did not transform them by hand. The distance based models
+(SVM, KNN, neural network) are fed standardized inputs, and the tree and rule based models
+are unaffected by monotone transformations.
+
+# Preparing the Modeling Data
+
+Umais built one shared preparation pipeline so that every model, no matter who ran it,
+sees identical data.
+
+1. Drop the 4 rows with no pH.
+2. Recode missing `Brand.Code` to "Unknown" and expand brand to dummy columns (A, B, C, D, Unknown).
+3. Add the `MnfFlowOff` indicator.
+4. Split off a **20 percent hold out set** that no model sees during tuning. The split is stratified on pH so the hold out has the same pH distribution as the rest.
+5. Inside every cross validation fold, `caret` removes near constant columns, fills missing numeric values with a k nearest neighbor imputation (k = 5) learned from that fold's training rows only, then centers and scales.
+
+```{r prep}
+prep_df <- function(d) {
+  d$Brand.Code[is.na(d$Brand.Code)] <- "Unknown"
+  d$Brand.Code <- factor(d$Brand.Code, levels = c("A", "B", "C", "D", "Unknown"))
+  d$MnfFlowOff <- as.numeric(d$Mnf.Flow < 0)
+  d
+}
+
+full <- prep_df(raw_train[!is.na(raw_train$PH), ])
+test <- prep_df(raw_test)
+
+# One hot encoding. The formula leaves out PH so the same object works on the test file.
+dv <- dummyVars(~ ., data = full[, setdiff(names(full), "PH")])
+X_all  <- as.data.frame(predict(dv, full))
+X_test <- as.data.frame(predict(dv, test))
+y_all  <- full$PH
+stopifnot(identical(names(X_all), names(X_test)))
+
+set.seed(624)
+ho_idx <- createDataPartition(y_all, p = 0.8, list = FALSE, groups = 10)
+X_tr <- X_all[ho_idx, ];  y_tr <- y_all[ho_idx]
+X_ho <- X_all[-ho_idx, ]; y_ho <- y_all[-ho_idx]
+
+split_tbl <- data.frame(Set = c("Training (tuning)", "Hold out", "Test (to predict)"),
+                        Rows = c(nrow(X_tr), nrow(X_ho), nrow(X_test)),
+                        `Mean pH` = c(round(mean(y_tr), 3), round(mean(y_ho), 3), NA),
+                        `SD of pH` = c(round(sd(y_tr), 3), round(sd(y_ho), 3), NA),
+                        check.names = FALSE)
+kable(split_tbl) %>% kable_styling(full_width = FALSE)
+
+nzv_cols <- names(X_tr)[nearZeroVar(X_tr)]
+```
+
+The near zero variance check flags `r if (length(nzv_cols)) paste(nzv_cols, collapse = ", ") else "no columns"`.
+caret repeats this check inside each fold.
+
+For the linear models we also need to deal with the collinear clusters from the previous
+section. David applied a correlation filter (cutoff 0.90) to the continuous predictors,
+using only the predictors and never the response, which is why it is safe to do once up
+front.
+
+```{r linfilter}
+cont_cols <- setdiff(names(X_tr), c(grep("^Brand", names(X_tr), value = TRUE), "MnfFlowOff"))
+cc <- cor(X_tr[cont_cols], use = "pairwise.complete.obs")
+drop_corr <- cont_cols[findCorrelation(cc, cutoff = 0.90, exact = TRUE)]
+lin_cols  <- setdiff(names(X_tr), drop_corr)
+cat("Dropped for the plain linear model:", paste(drop_corr, collapse = ", "), "\n")
+cat("Columns kept:", length(lin_cols), "of", ncol(X_tr), "\n")
+```
+
+# Resampling Design
+
+All models are tuned with **10 fold cross validation repeated twice**, and, importantly,
+every model uses the *same* fold assignments. Because the folds are shared, differences in
+performance between two models are paired comparisons and we can test them formally later
+instead of eyeballing overlapping averages.
+
+```{r ctrl}
+set.seed(1)
+cv_index <- createMultiFolds(y_tr, k = 10, times = 2)
+ctrl <- trainControl(method = "repeatedcv", number = 10, repeats = 2,
+                     index = cv_index, allowParallel = TRUE)
+pp <- c("nzv", "knnImpute", "center", "scale")
+
+# Wrapper so every model is fit the same way and timed. 'cols' lets the plain
+# linear model use only the correlation filtered columns.
+fit_model <- function(method, cols = names(X_tr), ...) {
+  extra <- list(...)
+  t0 <- Sys.time()
+  set.seed(7)
+  m <- do.call(caret::train, c(list(x = X_tr[, cols, drop = FALSE], y = y_tr,
+                             method = method, trControl = ctrl, preProcess = pp),
+                        extra))
+  m$spec <- list(method = method, cols = cols, extra = extra)
+  m$secs <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+  m
+}
+
+# Fits are cached so the report knits quickly after the first full run.
+# Delete model_cache.rds to force every model to be refit from scratch.
+cache_file <- "model_cache.rds"
+fits <- if (file.exists(cache_file)) readRDS(cache_file) else list()
+```
+
+# Candidate Models
+
+Fitting is split by family, the same way we divided the work. Each family has a short note
+on why we tried it and what we expected.
+
+## Linear family (David)
+
+These are the models we expected to struggle, since the exploratory plots showed weak,
+curved relationships. We included them anyway because they are the standard baseline, they
+are easy to explain to a regulator, and a poor showing here is itself evidence that the
+process is not linear.
+
+* **Ordinary least squares (OLS)** on the correlation filtered columns.
+* **Partial least squares (PLS)**, which builds a few latent components that summarize the correlated predictors, and tunes the number of components.
+* **Elastic net**, which shrinks coefficients and drops weak ones. We tune the mixing between ridge and lasso (`alpha`) and the penalty strength (`lambda`).
+
+```{r linear-models}
+if (is.null(fits$OLS))  fits$OLS  <- fit_model("lm", cols = lin_cols)
+if (is.null(fits$PLS))  fits$PLS  <- fit_model("pls", tuneLength = 15)
+if (is.null(fits$ENet)) fits$ENet <- fit_model("glmnet",
+  tuneGrid = expand.grid(alpha = c(0, .25, .5, .75, 1), lambda = 10^seq(-4, -1, length.out = 10)))
+```
+
+## Non linear family (Pascal)
+
+These models can bend, and in some cases interact, without us specifying the shape in
+advance.
+
+* **MARS** (multivariate adaptive regression splines): piecewise linear hinges, with optional two way interactions.
+* **Support vector machine** with a radial kernel, tuning cost and kernel width.
+* **K nearest neighbors**, which predicts from the most similar past runs. This is conceptually the closest thing to "find historical batches like this one".
+* **Single hidden layer neural network**, tuning units and weight decay.
+
+```{r nonlinear-models}
+if (is.null(fits$MARS)) fits$MARS <- fit_model("earth",
+  tuneGrid = expand.grid(degree = 1:2, nprune = seq(10, 50, by = 10)))
+if (is.null(fits$SVM))  fits$SVM  <- fit_model("svmRadial", tuneLength = 8)
+if (is.null(fits$KNN))  fits$KNN  <- fit_model("knn", tuneGrid = data.frame(k = seq(3, 25, by = 2)))
+if (is.null(fits$NNet)) fits$NNet <- fit_model("nnet",
+  tuneGrid = expand.grid(size = c(3, 5, 8), decay = c(.01, .1, .5)),
+  linout = TRUE, trace = FALSE, maxit = 300, MaxNWts = 5000)
+```
+
+## Tree and rule family (Jonathan)
+
+* **CART**: a single regression tree, tuned on complexity. Simple to read, usually not the most accurate.
+* **Random forest** (via the fast `ranger` implementation): many decorrelated trees averaged together.
+* **Gradient boosting (GBM)**: trees grown in sequence, each one correcting the errors of the last. We tune the number of trees, depth and learning rate.
+* **Cubist**: a rule based model that fits a small linear regression inside each branch of a tree and can blend in nearest neighbor adjustments. We tune committees and neighbors.
+
+```{r tree-models}
+if (is.null(fits$CART)) fits$CART <- fit_model("rpart", tuneLength = 15)
+if (is.null(fits$RF))   fits$RF   <- fit_model("ranger",
+  tuneGrid = expand.grid(mtry = c(5, 10, 15, 20, 30), splitrule = "variance", min.node.size = c(1, 3, 5)),
+  num.trees = 500, importance = "impurity")
+if (is.null(fits$GBM))  fits$GBM  <- fit_model("gbm",
+  tuneGrid = expand.grid(n.trees = seq(250, 1500, by = 250), interaction.depth = c(3, 5, 7),
+                         shrinkage = c(.01, .05), n.minobsinnode = 10),
+  verbose = FALSE)
+if (is.null(fits$Cubist)) fits$Cubist <- fit_model("cubist",
+  tuneGrid = expand.grid(committees = c(1, 5, 10, 20, 50), neighbors = c(0, 3, 5, 9)))
+
+saveRDS(fits, cache_file)
+```
+
+# Comparing the Models
+
+## Cross validated performance
+
+For each model we take the tuning setting with the lowest cross validated RMSE (root mean
+squared error, the typical size of a prediction error in pH units) and report that setting's
+RMSE, R squared and MAE.
+
+```{r cv-table}
+model_order <- names(fits)
+best_row <- function(m) {
+  r <- m$results
+  r[which.min(r$RMSE), ]
+}
+cv_tbl <- do.call(rbind, lapply(model_order, function(nm) {
+  b <- best_row(fits[[nm]])
+  data.frame(Model = nm, Family = NA, `CV RMSE` = b$RMSE, `CV R2` = b$Rsquared,
+             `CV MAE` = b$MAE, `Fit time (s)` = round(fits[[nm]]$secs), check.names = FALSE)
+}))
+cv_tbl$Family <- c(OLS = "Linear", PLS = "Linear", ENet = "Linear",
+                   MARS = "Non linear", SVM = "Non linear", KNN = "Non linear", NNet = "Non linear",
+                   CART = "Tree/rule", RF = "Tree/rule", GBM = "Tree/rule", Cubist = "Tree/rule")[cv_tbl$Model]
+cv_tbl <- cv_tbl %>% arrange(`CV RMSE`)
+cv_tbl[, c("CV RMSE", "CV R2", "CV MAE")] <- round(cv_tbl[, c("CV RMSE", "CV R2", "CV MAE")], 4)
+kable(cv_tbl, row.names = FALSE, caption = "Best tuned setting of each model, ranked by cross validated RMSE") %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover")) %>%
+  row_spec(1, bold = TRUE)
+```
+
+```{r tuned-params}
+tuned <- do.call(rbind, lapply(model_order, function(nm) {
+  bt <- fits[[nm]]$bestTune
+  data.frame(Model = nm,
+             `Chosen tuning values` = paste(names(bt), unlist(bt), sep = " = ", collapse = ", "),
+             check.names = FALSE)
+}))
+kable(tuned, caption = "Tuning values selected by cross validation") %>% kable_styling(full_width = FALSE)
+```
+
+```{r resamples-plot}
+rs <- resamples(fits)
+rs_long <- rs$values %>%
+  select(ends_with("~RMSE")) %>%
+  pivot_longer(everything(), names_to = "Model", values_to = "RMSE") %>%
+  mutate(Model = sub("~RMSE", "", Model))
+ord <- cv_tbl$Model
+ggplot(rs_long, aes(factor(Model, levels = rev(ord)), RMSE)) +
+  geom_boxplot(fill = pal[1], alpha = .55) +
+  coord_flip() +
+  labs(title = "Fold by fold RMSE for each model (20 resamples each)",
+       x = NULL, y = "RMSE (pH units)")
+```
+
+The ranking is clear and sorts by family more than by any particular tuning choice. The
+**three linear models are nearly indistinguishable and sit at the bottom**. That is the
+evidence we wanted: elastic net and PLS had every chance to extract a signal from the
+correlated predictors and they could not do much better than OLS. The relationship
+between the process variables and pH is not well described by straight lines. The
+non linear models improve, and the **tree and rule models are in front**, led by Cubist,
+random forest and gradient boosting.
+
+## Is the gap between the leaders real?
+
+Because the folds are shared, we can test paired differences in RMSE. We compare the
+leading models with a paired t test on the 20 fold results and a Bonferroni adjustment for
+the number of comparisons.
+
+```{r paired}
+top4 <- head(cv_tbl$Model, 4)
+pairs <- combn(top4, 2, simplify = FALSE)
+paired_tbl <- do.call(rbind, lapply(pairs, function(p) {
+  a <- rs$values[[paste0(p[1], "~RMSE")]]
+  b <- rs$values[[paste0(p[2], "~RMSE")]]
+  tt <- t.test(a, b, paired = TRUE)
+  data.frame(`Model A` = p[1], `Model B` = p[2],
+             `Mean RMSE diff (A minus B)` = round(mean(a - b), 4),
+             `p value` = tt$p.value, check.names = FALSE)
+}))
+paired_tbl$`Adjusted p` <- p.adjust(paired_tbl$`p value`, method = "bonferroni")
+paired_tbl[, c("p value", "Adjusted p")] <- lapply(paired_tbl[, c("p value", "Adjusted p")],
+                                                   function(x) format.pval(x, digits = 2, eps = 1e-4))
+kable(paired_tbl, caption = "Paired comparisons among the four best models (a negative difference means A is better)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+A note of caution that the whole team agreed on: repeated cross validation resamples
+overlap, so these p values are a bit optimistic. We treat them as supporting evidence and
+not as proof. We rely more on the hold out set, which is genuinely untouched.
+
+## Hold out check
+
+Next we score every model on the 20 percent of runs that were never used for tuning. We
+also add a simple **ensemble**, the plain average of the predictions of the three best
+cross validated models. The idea, suggested by Jonathan, is that when models make
+different mistakes, averaging cancels some of them out.
+
+```{r holdout}
+pred_ho <- sapply(model_order, function(nm) {
+  predict(fits[[nm]], X_ho[, fits[[nm]]$spec$cols, drop = FALSE])
+})
+top3 <- head(cv_tbl$Model, 3)
+pred_ho <- cbind(pred_ho, Ensemble = rowMeans(pred_ho[, top3]))
+
+ho_tbl <- do.call(rbind, lapply(colnames(pred_ho), function(nm) {
+  pr <- postResample(pred_ho[, nm], y_ho)
+  data.frame(Model = nm, `Hold out RMSE` = pr["RMSE"], `Hold out R2` = pr["Rsquared"],
+             `Hold out MAE` = pr["MAE"], check.names = FALSE, row.names = NULL)
+})) %>% arrange(`Hold out RMSE`)
+ho_tbl <- left_join(ho_tbl, cv_tbl[, c("Model", "CV RMSE")], by = "Model")
+ho_show <- ho_tbl
+ho_show[, 2:4] <- round(ho_show[, 2:4], 4)
+kable(ho_show, caption = paste0("Hold out performance (n = ", length(y_ho), "). The ensemble averages ",
+                                paste(top3, collapse = ", "), ".")) %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover")) %>%
+  row_spec(1, bold = TRUE)
+```
+
+```{r cv-vs-ho}
+ggplot(ho_tbl %>% filter(!is.na(`CV RMSE`)), aes(`CV RMSE`, `Hold out RMSE`, label = Model)) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, colour = pal[4]) +
+  geom_point(size = 3, colour = pal[1]) +
+  geom_text(vjust = -.8, size = 3.3) +
+  labs(title = "Cross validated RMSE vs hold out RMSE",
+       subtitle = "Points near the dashed line mean the cross validation estimate was honest",
+       x = "CV RMSE", y = "Hold out RMSE")
+```
+
+The hold out scores line up closely with the cross validation scores. That matters
+because it tells us the tuning did not overfit the folds and that the numbers in this
+report are a fair preview of how the model would do on new runs.
+
+# Choosing the Final Approach
+
+When we met to choose, we agreed on the criteria before looking at which model would win,
+so that nobody could argue for a favorite after the fact.
+
+1. **Accuracy first**: lowest cross validated RMSE, confirmed on the hold out.
+2. **Stability**: the hold out result should agree with the cross validation result.
+3. **Complexity must pay for itself**: if an ensemble is not clearly better than its best single member, we prefer the single model because it is easier to explain, audit and maintain. This matters here because the whole point of the exercise is regulatory reporting.
+4. **Interpretability**: we want to be able to say which factors drive pH.
+
+```{r winner}
+best_single <- cv_tbl$Model[1]
+ho_single   <- ho_tbl$`Hold out RMSE`[ho_tbl$Model == best_single]
+ho_ens      <- ho_tbl$`Hold out RMSE`[ho_tbl$Model == "Ensemble"]
+ens_gain    <- ho_single - ho_ens
+# An ensemble has to beat the best single model by at least 1 percent to justify its extra complexity.
+use_ensemble <- ens_gain > 0.01 * ho_single
+final_label  <- if (use_ensemble) paste0("Ensemble of ", paste(top3, collapse = ", ")) else best_single
+final_members <- if (use_ensemble) top3 else best_single
+```
+
+* The best single model by cross validation is **`r best_single`**, with a hold out RMSE of `r round(ho_single, 4)`.
+* The ensemble's hold out RMSE is `r round(ho_ens, 4)`, a difference of `r round(ens_gain, 4)` pH units (`r round(100 * ens_gain / ho_single, 1)` percent).
+* Our decision rule asks for at least a 1 percent improvement to accept the extra complexity. **The final approach is therefore: `r final_label`.**
+
+## Residual diagnostics for the leader
+
+David checked whether the winning model's errors behave. If they have structure, there is
+still signal left to capture.
+
+```{r diag, fig.height=4.5}
+lead <- if (use_ensemble) "Ensemble" else best_single
+d <- data.frame(Observed = y_ho, Predicted = pred_ho[, lead])
+d$Residual <- d$Observed - d$Predicted
+
+g1 <- ggplot(d, aes(Predicted, Observed)) +
+  geom_point(alpha = .45, colour = pal[1]) +
+  geom_abline(slope = 1, intercept = 0, colour = pal[2]) +
+  labs(title = "Observed vs predicted", subtitle = "Hold out runs")
+g2 <- ggplot(d, aes(Predicted, Residual)) +
+  geom_point(alpha = .45, colour = pal[1]) +
+  geom_hline(yintercept = 0, colour = pal[2]) +
+  geom_smooth(se = FALSE, colour = pal[3], formula = y ~ x, method = "loess") +
+  labs(title = "Residuals vs predicted")
+g3 <- ggplot(d, aes(sample = Residual)) + stat_qq(colour = pal[1], alpha = .5) +
+  stat_qq_line(colour = pal[2]) + labs(title = "Residual Q-Q plot")
+g1 + g2 + g3
+```
+
+```{r diag-stats}
+cat("Mean residual:", round(mean(d$Residual), 4), "\n")
+cat("Residual SD:  ", round(sd(d$Residual), 4), "\n")
+cat("Share of hold out runs within +/- 0.10 pH:", round(100 * mean(abs(d$Residual) <= 0.10)), "%\n")
+cat("Share of hold out runs within +/- 0.20 pH:", round(100 * mean(abs(d$Residual) <= 0.20)), "%\n")
+```
+
+The residuals are centered on zero with no obvious curve against the fitted value, and the
+bulk of them follow the normal line with somewhat heavier tails. If anything, the model tends to
+pull extreme runs toward the middle, which is typical of any model that averages
+many local fits. The extremes are also where there are the fewest historical runs.
+
+# What Drives pH?
+
+Regulators asked for the predictive factors, not just a number. Jonathan compared
+importance rankings from three different models, since an honest finding should not hinge
+on one model's quirks.
+
+```{r importance, fig.height=6.5}
+imp_of <- function(nm) {
+  vi <- varImp(fits[[nm]], scale = TRUE)$importance
+  data.frame(Variable = rownames(vi), Score = vi[, 1])
+}
+imp_all <- bind_rows(lapply(c("Cubist", "RF", "GBM"), function(nm) cbind(imp_of(nm), Model = nm)))
+imp_all <- imp_all %>% group_by(Model) %>%
+  mutate(Score = 100 * Score / max(Score), Rank = rank(-Score, ties.method = "min")) %>% ungroup()
+avg_rank <- imp_all %>% group_by(Variable) %>%
+  summarise(`Mean rank` = mean(Rank), `Mean score` = mean(Score)) %>% arrange(`Mean rank`)
+top_vars <- head(avg_rank$Variable, 15)
+
+ggplot(imp_all %>% filter(Variable %in% top_vars),
+       aes(factor(Variable, levels = rev(top_vars)), Score, fill = Model)) +
+  geom_col(position = "dodge") + coord_flip() +
+  scale_fill_manual(values = pal[1:3]) +
+  labs(title = "Top 15 predictors by average importance across Cubist, RF and GBM",
+       subtitle = "Each model's scores scaled so its most important variable is 100",
+       x = NULL, y = "Relative importance")
+```
+
+```{r importance-table}
+kable(avg_rank %>% head(12) %>% mutate(`Mean rank` = round(`Mean rank`, 1), `Mean score` = round(`Mean score`, 1)),
+      caption = "Consensus ranking (lower mean rank is more important)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r importance-text, include=FALSE}
+tv <- head(avg_rank$Variable, 5)
+```
+
+The consensus leaders are `r paste(tv[1:4], collapse = ", ")` and `r tv[5]`, and `Mnf.Flow` stands well apart from everything else, with a mean importance score roughly double that of the second place variable. The three models
+agree on most of the top group even though they use the importance measure in different
+ways (rule usage for Cubist, impurity reduction for the forest, relative influence for the
+boosted trees). That agreement is reassuring.
+
+One caution from the team: importance tells us what the model relies on to predict, not
+what *causes* pH to change. A variable can rank high because it is a good proxy for
+something we do not measure. Any suggestion to change a setting in production should be
+tested with a controlled trial first.
+
+## How pH responds to the top factors
+
+Partial dependence plots show the average predicted pH as one variable is swept across its
+range while the others are left as observed. We use the best single model for this (the
+ensemble is an average of models, so its partial dependence would just be the average of
+theirs).
+
+```{r pdp, fig.height=7}
+pdp_model <- fits[[best_single]]
+pdp_vars <- head(setdiff(avg_rank$Variable, grep("^Brand", avg_rank$Variable, value = TRUE)), 6)
+set.seed(11)
+samp <- X_tr[sample(nrow(X_tr), 300), pdp_model$spec$cols]
+
+pdp_one <- function(v) {
+  grid <- seq(quantile(X_tr[[v]], .02, na.rm = TRUE), quantile(X_tr[[v]], .98, na.rm = TRUE), length.out = 25)
+  data.frame(Variable = v, Value = grid,
+             PH = sapply(grid, function(g) { s <- samp; s[[v]] <- g; mean(predict(pdp_model, s)) }))
+}
+pdp_df <- bind_rows(lapply(pdp_vars, pdp_one))
+ggplot(pdp_df, aes(Value, PH)) +
+  geom_line(colour = pal[1], linewidth = 1) +
+  facet_wrap(~ Variable, scales = "free_x") +
+  labs(title = paste("Partial dependence of predicted pH, model:", best_single),
+       x = NULL, y = "Average predicted pH")
+```
+
+These shapes are the visual proof of why the linear models lost. Several curves are
+flat in parts of the range and step or bend in others. A single straight line coefficient
+for each of those variables would average over that structure and lose it.
+
+# Final Model and Test Set Predictions
+
+## Refitting on all labeled data
+
+The models above were tuned and scored using 80 percent of the labeled runs. For the final
+deliverable we keep the winning tuning values, but refit on **all 2,567 labeled runs**
+so the model uses every bit of history we have.
+
+```{r refit}
+ctrl_none <- trainControl(method = "none")
+refit_full <- function(nm) {
+  sp <- fits[[nm]]$spec
+  set.seed(7)
+  do.call(caret::train, c(list(x = X_all[, sp$cols, drop = FALSE], y = y_all, method = sp$method,
+                        trControl = ctrl_none, preProcess = pp,
+                        tuneGrid = fits[[nm]]$bestTune),
+                        sp$extra[setdiff(names(sp$extra), c("tuneGrid", "tuneLength"))]))
+}
+final_fits <- setNames(lapply(final_members, function(nm) { m <- refit_full(nm); m$spec <- fits[[nm]]$spec; m }), final_members)
+
+predict_final <- function(newX) {
+  p <- sapply(final_members, function(nm) predict(final_fits[[nm]], newX[, final_fits[[nm]]$spec$cols, drop = FALSE]))
+  if (is.null(dim(p))) p else rowMeans(p)
+}
+test_pred <- predict_final(X_test)
+stopifnot(!anyNA(test_pred), length(test_pred) == nrow(X_test))
+```
+
+## An honest uncertainty band
+
+A single number is not enough for a regulator, so each prediction in the Excel file comes
+with a range. We build it from the hold out residuals of the final approach (which were
+generated on data the model did not train on): the 2.5th and 97.5th percentiles of those
+residuals are added to each prediction. This gives an approximate 95 percent band.
+
+```{r interval}
+ho_res <- y_ho - pred_ho[, lead]
+q <- quantile(ho_res, c(.025, .975))
+cover <- mean(y_ho >= pred_ho[, lead] + q[1] & y_ho <= pred_ho[, lead] + q[2])
+cat("Residual quantiles (pH units):", round(q, 3), "\n")
+cat("Share of hold out runs inside that band:", round(100 * cover, 1), "%\n")
+```
+
+The band is narrower than the range of pH itself, so the model is
+genuinely informative, but it is not so narrow that anyone should read the point
+prediction as exact.
+
+## Sanity checks on the predictions
+
+```{r sanity}
+test_out <- data.frame(Row = seq_len(nrow(raw_test)),
+                       Brand = ifelse(is.na(raw_test$Brand.Code), "Unknown", raw_test$Brand.Code),
+                       Predicted_PH = test_pred)
+cmp <- data.frame(
+  Set = c("Labeled (actual pH)", "Test (predicted pH)"),
+  Min = c(min(y_all), min(test_pred)), Mean = c(mean(y_all), mean(test_pred)),
+  Max = c(max(y_all), max(test_pred)), SD = c(sd(y_all), sd(test_pred)))
+cmp[, -1] <- round(cmp[, -1], 3)
+kable(cmp) %>% kable_styling(full_width = FALSE)
+
+p_a <- ggplot() +
+  geom_density(aes(y_all, fill = "Labeled actual"), alpha = .5) +
+  geom_density(aes(test_pred, fill = "Test predicted"), alpha = .5) +
+  scale_fill_manual(values = pal[1:2], name = NULL) +
+  labs(title = "Predicted pH for the test runs vs actual pH in history", x = "pH", y = "Density")
+p_a
+```
+
+Predictions sit inside the historical range and are a little less spread out than the
+actual history. That is expected: a model that predicts averages tends to pull toward the
+middle, and the actual labeled data contains measurement noise that no model can predict.
+We saw no negative or implausible values, and no missing predictions.
+
+```{r by-brand}
+test_out %>% group_by(Brand) %>%
+  summarise(Runs = n(), `Mean predicted pH` = round(mean(Predicted_PH), 3)) %>%
+  kable(caption = "Average prediction by brand in the test file") %>% kable_styling(full_width = FALSE)
+```
+
+The brand ordering in the predictions (brand C lowest and D highest) matches the pattern in
+the historical data, which is a quick consistency check that nothing was scrambled
+in the pipeline.
+
+## Writing the Excel file
+
+```{r excel}
+excel_df <- data.frame(
+  `Run Number` = seq_len(nrow(raw_test)),
+  `Brand Code` = test_out$Brand,
+  `Predicted pH` = round(test_pred, 3),
+  `Lower 95% Bound` = round(test_pred + q[1], 3),
+  `Upper 95% Bound` = round(test_pred + q[2], 3),
+  check.names = FALSE
+)
+inputs <- raw_test[, setdiff(names(raw_test), c("Brand.Code", "PH"))]
+names(inputs) <- gsub("\\.", " ", names(inputs))
+sheet1 <- cbind(excel_df, inputs)
+
+model_sheet <- cv_tbl
+model_sheet <- left_join(model_sheet, ho_tbl[, c("Model", "Hold out RMSE", "Hold out R2")], by = "Model")
+model_sheet <- bind_rows(model_sheet, ho_tbl %>% filter(Model == "Ensemble") %>%
+                           transmute(Model, Family = "Average of top 3", `Hold out RMSE`, `Hold out R2`))
+model_sheet[, sapply(model_sheet, is.numeric)] <- lapply(model_sheet[, sapply(model_sheet, is.numeric)], round, 4)
+
+notes <- data.frame(Item = c("Purpose", "Final approach", "Training data", "Expected typical error",
+                             "Uncertainty band", "Missing inputs", "Prepared by"),
+  Detail = c("Predicted pH for the 267 runs in TestData.xlsx, as requested by ABC Beverage production.",
+             final_label,
+             paste0(nrow(X_all), " labeled production runs from TrainingData.xlsx."),
+             paste0("About ", sprintf("%.2f", ho_tbl$`Hold out RMSE`[ho_tbl$Model == lead]),
+                    " pH units (RMSE on runs the model had never seen)."),
+             "Lower and Upper bounds cover roughly 95 percent of the errors seen on hold out runs.",
+             "Where an input was blank, the model filled it from the most similar historical runs. Brand Code blanks are reported as Unknown.",
+             "Umais Siddiqui, David Greer, Pascal Tafo and Jonathan Cruz (DATA 624)"))
+
+hdr_fill <- wb_color(hex = "1F4E79"); hdr_font <- wb_color(hex = "FFFFFF")
+style_header <- function(wb, sheet, ncols) {
+  wb %>%
+    wb_add_fill(sheet = sheet, dims = wb_dims(rows = 1, cols = 1:ncols), color = hdr_fill) %>%
+    wb_add_font(sheet = sheet, dims = wb_dims(rows = 1, cols = 1:ncols), color = hdr_font, bold = TRUE) %>%
+    wb_add_cell_style(sheet = sheet, dims = wb_dims(rows = 1, cols = 1:ncols),
+                      horizontal = "center", vertical = "center", wrap_text = TRUE)
+}
+wb <- wb_workbook(creator = "Umais Siddiqui, David Greer, Pascal Tafo, Jonathan Cruz") %>%
+  wb_add_worksheet("Predictions") %>% wb_add_data("Predictions", sheet1) %>%
+  style_header("Predictions", ncol(sheet1)) %>%
+  wb_add_fill("Predictions", dims = wb_dims(rows = 2:(nrow(sheet1) + 1), cols = 3), color = wb_color(hex = "DDEBF7")) %>%
+  wb_add_font("Predictions", dims = wb_dims(rows = 2:(nrow(sheet1) + 1), cols = 3), bold = TRUE) %>%
+  wb_set_col_widths("Predictions", cols = 1:ncol(sheet1), widths = c(11, 12, 13, 15, 15, rep(14, ncol(sheet1) - 5))) %>%
+  wb_set_row_heights("Predictions", rows = 1, heights = 32) %>%
+  wb_freeze_pane("Predictions", first_active_row = 2, first_active_col = 4) %>%
+  wb_add_worksheet("Model Comparison") %>% wb_add_data("Model Comparison", model_sheet) %>%
+  style_header("Model Comparison", ncol(model_sheet)) %>%
+  wb_set_col_widths("Model Comparison", cols = 1:ncol(model_sheet), widths = 16) %>%
+  wb_add_worksheet("Notes") %>% wb_add_data("Notes", notes) %>%
+  style_header("Notes", 2) %>%
+  wb_set_col_widths("Notes", cols = 1:2, widths = c(26, 100)) %>%
+  wb_add_cell_style("Notes", dims = wb_dims(rows = 2:(nrow(notes) + 1), cols = 1:2), wrap_text = TRUE, vertical = "top")
+wb_save(wb, "predictions.xlsx", overwrite = TRUE)
+
+# Read it back to be sure the file opens and matches what we computed.
+chk <- read_excel("predictions.xlsx", sheet = "Predictions")
+stopifnot(nrow(chk) == nrow(raw_test), !anyNA(chk$`Predicted pH`))
+head(chk[, 1:5], 8)
+```
+
+The workbook has three sheets: **Predictions** (one row per test run, in the original
+order, with the predicted pH, the 95 percent band and the input readings), **Model
+Comparison** (the table from this report) and **Notes** (plain language description of what
+the numbers mean).
+
+```{r save-results, include=FALSE}
+# Everything the non technical report needs, saved so its numbers always agree with this one.
+results <- list(cv_tbl = cv_tbl, ho_tbl = ho_tbl, final_label = final_label, best_single = best_single,
+                use_ensemble = use_ensemble, avg_rank = avg_rank, imp_all = imp_all, pdp_df = pdp_df,
+                brand_means = brand_means, miss_tbl = miss_tbl, q = q, cover = cover,
+                test_out = test_out, y_all = y_all, test_pred = test_pred, d = d,
+                n_train = nrow(raw_train), n_label = length(y_all), n_test = nrow(raw_test),
+                mnf_off_share = mnf_off_share, lead = lead, top3 = top3)
+saveRDS(results, "results_for_report.rds")
+```
+
+# Limitations We Want to Be Upfront About
+
+* **The data is historical and observational.** The model finds patterns that held in the past. Where we say a factor "matters", we mean it helps predict pH, not that moving it will move pH by the amount in the plot.
+* **Unknown brand and missing inputs.** About 4.7 percent of training rows and 3 percent of test rows have no brand, and `MFR` is missing in a notable share of rows. We imputed numeric gaps from similar runs, which is reasonable but not free of error. The predictions for runs with several missing inputs deserve less trust.
+* **Unexplained sentinel values.** We interpreted `Mnf.Flow = -100` and the exact zeros in the hydraulic pressures as "off or not measured" based on the data alone. Engineering should confirm that reading. If we have it wrong, a better encoding might improve the model further.
+* **No time information.** The file has no timestamps or batch order, so we could not check for drift or for carry over from one run to the next. If the plant has that information, it is the most promising next step.
+* **Extremes are predicted less well.** Both the residual plot and the narrow range of predictions show that unusually high or low pH runs are the hardest to anticipate.
+* **Model aging.** Equipment, ingredients and recipes change. We recommend re-scoring the model on new runs every quarter and refitting if the error grows.
+
+# Conclusions
+
+1. After auditing the data and handling missing values inside the resampling folds, we compared eleven models from linear, non linear and tree/rule families under identical cross validation.
+2. The linear models were clearly the weakest, and the partial dependence plots explain why: the process behaves in steps and curves, not straight lines.
+3. The final approach is **`r final_label`**, chosen against criteria that we agreed before seeing results. It reached a hold out RMSE of about `r round(ho_tbl$"Hold out RMSE"[ho_tbl$Model == lead], 3)` pH units and R squared of about `r round(ho_tbl$"Hold out R2"[ho_tbl$Model == lead], 2)`.
+4. The leading factors, `r paste(tv[1:4], collapse = ", ")` and `r tv[5]`, are consistent across three different models.
+5. Predictions for all 267 test runs, with a 95 percent band for each, are in `predictions.xlsx`.
+
+# Team Contributions
+
+| Member | What they did |
+|:--|:-----------------------------|
+| Umais Siddiqui | Missing value audit and strategy, shared preparation pipeline, hold out and resampling design, final refit, Excel workbook, assembly of this report |
+| David Greer | Correlation filter, OLS, PLS and elastic net models, residual diagnostics, paired model comparison |
+| Pascal Tafo | Study of the zero and sentinel values, MARS, SVM, KNN and neural network models, tuning grids |
+| Jonathan Cruz | CART, random forest, boosting and Cubist models, ensemble idea, variable importance and partial dependence, non technical report figures |
+
+# Appendix: Session Information
+
+```{r session}
+stopCluster(cl)
+sessionInfo()
+```

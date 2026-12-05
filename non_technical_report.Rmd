@@ -1,0 +1,344 @@
+---
+title: "Predicting the pH of Our Beverages"
+subtitle: "A plain language report for ABC Beverage leadership"
+author: "Umais Siddiqui, David Greer, Pascal Tafo and Jonathan Cruz"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: false
+    self_contained: true
+  word_document:
+    toc: true
+    toc_depth: 2
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 4.2, fig.align = "center", dpi = 150)
+library(dplyr); library(ggplot2); library(knitr); library(tidyr)
+r <- readRDS("results_for_report.rds")
+pal <- c("#1F4E79", "#C55A11", "#2E8B57", "#7F7F7F")
+theme_set(theme_minimal(base_size = 12) +
+            theme(plot.title = element_text(face = "bold"), panel.grid.minor = element_blank()))
+
+ho <- r$ho_tbl; cv <- r$cv_tbl
+final_rmse <- ho$`Hold out RMSE`[ho$Model == r$lead]
+final_r2   <- ho$`Hold out R2`[ho$Model == r$lead]
+ph_sd      <- sd(r$y_all)
+within_01  <- mean(abs(r$d$Residual) <= 0.10)
+within_02  <- mean(abs(r$d$Residual) <= 0.20)
+lin_rmse   <- ho$`Hold out RMSE`[ho$Model == "OLS"]
+band_lo    <- r$q[1]; band_hi <- r$q[2]
+best_rmse  <- ho$`Hold out RMSE`[ho$Model == r$best_single]
+ens_text <- if (r$use_ensemble) paste0("The combination was about ", round(100 * (best_rmse - final_rmse) / best_rmse, 1),
+  " percent more accurate than the best single method, which cleared our bar, so **the combination is our final approach**. We want to be candid that the margin was narrow. The combination and the best single method are close, and either would be a defensible choice.") else
+  paste0("The combination did not beat the best single method by enough to justify the extra complexity, so **", r$best_single, " is our final approach**.")
+
+friendly <- c(Mnf.Flow = "Manufacturing flow reading (Mnf Flow)",
+              Balling.Lvl = "Sugar level reading (Balling Lvl)",
+              Oxygen.Filler = "Oxygen at the filler",
+              Alch.Rel = "Alcohol release reading (Alch Rel)",
+              Pressure.Vacuum = "Vacuum pressure",
+              Air.Pressurer = "Air pressure",
+              Carb.Pressure1 = "Carbonation pressure, second reading",
+              Temperature = "Product temperature",
+              Usage.cont = "Ingredient usage (Usage cont)",
+              Brand.Code.C = "Brand C (compared with other brands)",
+              Bowl.Setpoint = "Filler bowl setpoint",
+              Filler.Level = "Filler level",
+              Pressure.Setpoint = "Pressure setpoint",
+              Carb.Rel = "Carbonation release reading (Carb Rel)",
+              Density = "Density", Balling = "Sugar reading (Balling)",
+              Carb.Flow = "Carbonation flow", Hyd.Pressure3 = "Hydraulic pressure 3",
+              Fill.Pressure = "Fill pressure", Carb.Volume = "Carbonation volume")
+nice <- function(v) ifelse(v %in% names(friendly), friendly[v], gsub("\\.", " ", v))
+```
+
+# The short version
+
+*Prepared by the four of us, Umais Siddiqui, David Greer, Pascal Tafo and Jonathan Cruz, for the production leadership team at ABC Beverage.*
+
+New regulations require ABC Beverage to show that we understand our manufacturing process and
+can predict the pH of what we make. As a group, we studied `r format(r$n_train, big.mark = ",")`
+past production runs, tried eleven different ways of turning the line's measurements into a pH
+prediction, and picked the approach that worked best on batches it had never seen. Here is what we found.
+
+* **We can predict pH well.** Our final method is typically off by about **`r sprintf("%.2f", final_rmse)` pH units**. About **`r round(100 * within_01)` percent** of the time it lands within 0.10 of the true pH, and about **`r round(100 * within_02)` percent** of the time within 0.20. To put that in context, if we simply guessed the average pH every time, we would typically be off by about `r sprintf("%.2f", ph_sd)`. Our method cuts the typical miss roughly in half.
+* **Simple, straight line thinking was not enough.** The easiest methods to explain were the least accurate. The process reacts to its inputs in steps and curves, and the methods that can follow those shapes did much better.
+* **One measurement stands out above all others.** The manufacturing flow reading (`Mnf Flow`) is the single most useful clue about pH. A handful of others, including a sugar level reading, oxygen at the filler, vacuum pressure and the brand being made, form a second tier.
+* **Every one of the `r r$n_test` test runs now has a predicted pH,** with a plausible range around it. They are in the Excel file `predictions.xlsx` that goes with this report.
+* **There are limits.** The model learns from history. It tells us what goes along with higher or lower pH, which is not the same as proving what causes it. We list the cautions in plain terms near the end.
+
+# Why we were asked to do this
+
+pH measures how acidic or basic a liquid is. For a beverage, pH affects taste, shelf life and
+safety, which is why regulators care about it and why leadership needs to be able to explain
+what drives it. Until now, pH was something we measured after the fact. Our assignment was to turn
+that around: use the readings we already collect along the line (pressures, temperatures,
+flow rates, and so on) to **predict** the pH of a run, and to explain which of those readings
+matter.
+
+We were given two files. One contained `r format(r$n_train, big.mark = ",")` past production
+runs, each with about 32 measurements and the pH that was recorded. The other contained
+`r r$n_test` runs where the pH had been left blank. Our job was to fill in those blanks, and to
+show our work.
+
+# How we worked as a team
+
+We did not want one person's favorite idea to decide the outcome, so we divided the work by
+type of method and then compared everything on equal terms.
+
+* **Umais** audited the data, decided how to handle gaps, set up the fair testing process, and built the Excel file.
+* **David** built the simplest, most traditional models (the "straight line" family) and checked how well their errors behaved.
+* **Pascal** built models that can follow curves and patterns, and investigated odd values in the data.
+* **Jonathan** built the "decision tree" family of models, worked out which measurements matter most, and designed the idea of combining the best models.
+
+We then met as a group, agreed on how we would judge the models **before** we knew who
+would win, and made the final selection together.
+
+# What we did, step by step
+
+## Step 1: Getting to know the data
+
+Before building anything, we looked for problems. Real factory data is never perfectly clean, and
+ours had three things worth explaining.
+
+1. **Blanks.** Some readings were missing, in a few columns more than others. The worst was a reading called `MFR`, blank in about 8 percent of past runs. The brand was blank in `r r$miss_tbl$Train[r$miss_tbl$Variable == "Brand.Code"]` runs. Only four past runs were missing the pH itself, and we set those aside since there is nothing to learn from a run with no answer.
+2. **A reading with a hidden switch.** The manufacturing flow reading was recorded as almost exactly minus 100 in about `r round(100 * r$mnf_off_share)` percent of runs, while every other run had a normal positive value. A negative flow does not make physical sense, so we believe minus 100 is a code the equipment uses when that measurement is off or not applicable. We told our models about this explicitly so they could treat those runs as a separate group. *We would like the engineering team to confirm this reading.*
+3. **Readings that are often exactly zero.** Three hydraulic pressure readings are zero in about a third of runs, which looks like a circuit that is simply not in use for those runs.
+
+## Step 2: Dealing with blanks without fooling ourselves
+
+Machines cannot learn from a blank, so something has to go in the gap. Our approach was to fill
+each gap using the most similar past runs. If a run is missing one pressure reading, we look at
+the runs that match it most closely on everything else, and use what those runs show. For missing
+brands we did not guess. We created an honest category called "Unknown", so the model can use
+it if blank brands turn out to behave differently.
+
+There is a subtle trap here that we were careful to avoid. If you fill in blanks using all of
+the data, and then test your model on the same data, the test is secretly easier than real life.
+We did the filling separately inside each practice round, so the testing stayed honest.
+
+## Step 3: Setting up a fair competition
+
+We tried **eleven** methods, in three broad families, and we wanted each to get a fair shot.
+
+```{r family-table}
+fam <- data.frame(
+  Family = c("Straight line methods", "Curve following methods", "Decision tree methods"),
+  `Methods we tried` = c("Ordinary regression, partial least squares, elastic net",
+                         "Splines (MARS), support vector machine, nearest neighbors, neural network",
+                         "Single decision tree, random forest, gradient boosting, Cubist"),
+  `The idea in plain words` = c(
+    "Assume each measurement pushes pH up or down by a fixed amount. Easy to explain and audit.",
+    "Allow the effect of a measurement to bend, flatten or change depending on other measurements.",
+    "Ask a series of yes or no questions about the readings, like a flowchart, and combine many flowcharts."),
+  check.names = FALSE)
+kable(fam)
+```
+
+To keep the competition fair we used two safeguards.
+
+* **Practice exams.** For every method, we repeatedly hid a slice of the past runs, trained on the rest, and checked the predictions against the hidden slice. We did this twenty times per method, always on the same slices, so every method took the same tests. This also let each method tune its own settings.
+* **A final exam.** Before any modeling, we locked away one fifth of the past runs. No method saw them during practice. Only once everything was tuned did we score each one on the locked away runs. This tells us how the method would do on genuinely new batches.
+
+# What we found
+
+## The tree methods won, the straight line methods came last
+
+The chart below shows the typical size of each method's miss on the final exam. Shorter bars are better.
+
+```{r model-chart, fig.height=5}
+ho_plot <- ho %>%
+  mutate(Family = case_when(Model %in% c("OLS", "PLS", "ENet") ~ "Straight line",
+                            Model %in% c("MARS", "SVM", "KNN", "NNet") ~ "Curve following",
+                            Model == "Ensemble" ~ "Combined (average of top 3)",
+                            TRUE ~ "Decision tree"),
+         Label = recode(Model, OLS = "Ordinary regression", PLS = "Partial least squares", ENet = "Elastic net",
+                        MARS = "MARS splines", SVM = "Support vector machine", KNN = "Nearest neighbors",
+                        NNet = "Neural network", CART = "Single decision tree", RF = "Random forest",
+                        GBM = "Gradient boosting", Cubist = "Cubist rules", Ensemble = "Average of top 3 trees"))
+ggplot(ho_plot, aes(reorder(Label, -`Hold out RMSE`), `Hold out RMSE`, fill = Family)) +
+  geom_col() + coord_flip() +
+  geom_text(aes(label = sprintf("%.3f", `Hold out RMSE`)), hjust = -0.1, size = 3.3) +
+  scale_fill_manual(values = c("Straight line" = pal[4], "Curve following" = pal[3],
+                               "Decision tree" = pal[1], "Combined (average of top 3)" = pal[2])) +
+  scale_y_continuous(expand = expansion(mult = c(0, .12))) +
+  labs(title = "Typical error on the final exam (in pH units)", x = NULL, y = "Typical error, lower is better", fill = NULL) +
+  theme(legend.position = "bottom")
+```
+
+A few observations from the group discussion.
+
+* **The three straight line methods ended up nearly identical.** We gave the more sophisticated ones every chance to improve on plain regression, and they barely did. That is telling us something about the factory, not about the methods: the relationship between the readings and pH simply is not a straight line.
+* **The decision tree family took the top three spots.** These methods are good at spotting things like "when this reading is high *and* that one is low, pH behaves differently," which is exactly the kind of pattern a straight line misses.
+* **The practice exam and the final exam agreed.** The scores we expected from the practice rounds were close to what we saw on the locked away runs. That gives us confidence that these numbers are a fair preview of real use, not a lucky result.
+
+## Our final choice: a team of three
+
+The group's rule was set in advance. We would pick the most accurate method, but we would only
+choose a more complicated combination if it was clearly better, because complicated approaches
+are harder to explain to regulators and harder to maintain.
+
+The best single method was **`r r$best_single`**. We also tested a simple **combination: take the
+three best tree methods (`r paste(r$top3, collapse = ", ")`) and average their predictions.** Think of it as asking three experienced
+operators and taking the middle of their answers. Where one is a bit high, another is often a bit
+low, and the errors partly cancel.
+
+`r ens_text`
+
+## How accurate is it, really?
+
+```{r obs-pred}
+d <- r$d
+ggplot(d, aes(Predicted, Observed)) +
+  geom_point(alpha = .45, colour = pal[1]) +
+  geom_abline(slope = 1, intercept = 0, colour = pal[2], linewidth = 1) +
+  labs(title = "Predicted pH versus actual pH, on runs the model never saw",
+       subtitle = "Points on the orange line would be perfect predictions",
+       x = "Predicted pH", y = "Actual pH")
+```
+
+The points hug the line, which is what we want. Some numbers to hold on to:
+
+* The typical miss is about **`r sprintf("%.2f", final_rmse)`** pH units, and the average absolute miss is about **`r sprintf("%.2f", ho$"Hold out MAE"[ho$Model == r$lead])`**.
+* About **`r round(100 * within_01)` in 100** predictions land within 0.10 of the actual pH.
+* The method explains about **`r round(100 * final_r2)` percent** of the run to run variation in pH. The rest is driven by things we do not measure, or by ordinary measurement noise.
+* It is **less sharp for unusual runs.** The very high and very low pH runs are rare, and the method tends to pull them toward the middle. If the leadership question is "can we catch the extreme batches," the answer is "somewhat, but not reliably."
+
+# What drives pH?
+
+Regulators asked specifically about the *factors* behind pH. To answer that fairly, Jonathan
+checked which readings three different models leaned on most, and we only trust the factors on which they agree.
+
+```{r importance, fig.height=5.5}
+top <- head(r$avg_rank, 10)
+ggplot(top, aes(reorder(nice(Variable), `Mean score`), `Mean score`)) +
+  geom_col(fill = pal[1]) + coord_flip() +
+  labs(title = "The ten readings the models rely on most",
+       subtitle = "Scores averaged across three models, scaled so the strongest single reading in each model equals 100",
+       x = NULL, y = "Relative importance")
+```
+
+**The manufacturing flow reading dominates.** Its score is roughly double that of the next reading. This is the
+one place where we would point the engineering team first.
+
+**A second tier of readings** (the sugar level reading, oxygen at the filler, the alcohol
+release reading, vacuum pressure, and which brand is being made) each contributes a smaller but real share.
+Brand matters because brand C runs a little more acidic on average than the others (average pH
+`r sprintf("%.2f", r$brand_means$"Mean pH"[r$brand_means$Brand.Code == "C"])` for brand C against
+`r sprintf("%.2f", r$brand_means$"Mean pH"[r$brand_means$Brand.Code == "D"])` for brand D).
+
+## What happens to pH as a reading changes?
+
+For the six most important readings that are not brand, we asked the model: if we slide this one
+reading from low to high while leaving everything else as it was, what happens to the predicted pH?
+
+```{r pdp, fig.height=6}
+pd <- r$pdp_df %>% mutate(Label = nice(Variable))
+ggplot(pd, aes(Value, PH)) +
+  geom_line(colour = pal[1], linewidth = 1) +
+  facet_wrap(~ Label, scales = "free_x", labeller = label_wrap_gen(24)) +
+  labs(title = "Average predicted pH as one reading is moved across its usual range",
+       subtitle = "Each panel covers the middle 96 percent of that reading in the historical data",
+       x = "Reading, in its original units", y = "Predicted pH") +
+  theme(strip.text = element_text(size = 9))
+```
+
+```{r pdp-table}
+pd_sum <- r$pdp_df %>% group_by(Variable) %>%
+  arrange(Value) %>%
+  summarise(Low = first(PH), High = last(PH), Swing = max(PH) - min(PH)) %>%
+  mutate(Direction = ifelse(High > Low, "Higher reading, higher pH", "Higher reading, lower pH"),
+         Reading = nice(Variable)) %>%
+  arrange(desc(Swing))
+kable(pd_sum %>% transmute(Reading, `Overall pattern` = Direction,
+                           `Predicted pH at low end` = sprintf("%.2f", Low),
+                           `Predicted pH at high end` = sprintf("%.2f", High)),
+      caption = "Overall direction of each of the six leading readings")
+```
+
+Two plain language points about these charts. First, the lines are not straight. Many of
+them are flat in some stretches and step up or down in others, which is why the simple methods
+did poorly. Second, the vertical movement is modest, a fraction of a pH unit, so no single reading
+controls pH by itself. It is the combination of readings that makes the prediction work.
+
+# The predictions
+
+All `r r$n_test` runs from the test file now have a predicted pH. They are in `predictions.xlsx`,
+which has three tabs.
+
+* **Predictions:** one row per run, in the original order, with the predicted pH, a lower bound and an upper bound, and the input readings for that run.
+* **Model Comparison:** the scorecard of all methods we tried.
+* **Notes:** a short description of what the numbers mean.
+
+```{r pred-dist}
+tp <- r$test_pred
+ggplot(data.frame(pH = c(r$y_all, tp), Group = rep(c("Past runs (actual pH)", "Test runs (predicted pH)"),
+                                                  c(length(r$y_all), length(tp)))),
+       aes(pH, fill = Group)) +
+  geom_density(alpha = .5) +
+  scale_fill_manual(values = pal[1:2]) +
+  labs(title = "Predicted pH for the new runs compared with what we have seen before", y = "Share of runs", fill = NULL) +
+  theme(legend.position = "bottom")
+```
+
+The predictions fall between `r sprintf("%.2f", min(tp))` and `r sprintf("%.2f", max(tp))`, with an average of
+`r sprintf("%.2f", mean(tp))`, which sits comfortably inside the historical range. They are somewhat
+less spread out than the history. That is normal for predictions: they capture the
+predictable part of pH and not the random noise.
+
+**How to read the range around each prediction.** Each prediction comes with a lower and an upper
+bound. In our locked away runs, the actual pH fell inside this kind of range about
+**`r round(100 * r$cover)` percent** of the time. The range extends about
+`r sprintf("%.2f", abs(band_lo))` below and `r sprintf("%.2f", band_hi)` above the prediction. So a predicted pH of 8.50
+should be read as "most likely between `r sprintf("%.2f", 8.5 + band_lo)` and `r sprintf("%.2f", 8.5 + band_hi)`", not as exactly 8.50.
+
+As a sanity check, brand C runs are predicted lowest and brand D highest, matching what the
+history shows.
+
+# Cautions and limits
+
+We want leadership to hear the limits from us rather than discover them later.
+
+1. **Prediction is not proof of cause.** The model found patterns in what happened. Before anyone changes a setting on the line to move pH, the engineering team should confirm it with a controlled trial.
+2. **Some readings need a second look.** We interpreted the minus 100 flow value and the zero pressures from the numbers alone. Plant engineers should confirm what they mean.
+3. **Runs with many missing readings deserve less trust.** We filled blanks sensibly, but a prediction built on several filled in readings is shakier than one built on a complete record.
+4. **Extreme batches are the hardest.** The model is least reliable exactly where it matters most for compliance, at unusually high or low pH.
+5. **The factory changes.** New equipment, suppliers or recipes can weaken a model over time. We recommend checking its predictions against actual pH every quarter and refitting if the errors grow.
+6. **We had no dates or batch order.** If the plant records when each run happened, we could check for drift over time, and that is probably the most promising upgrade.
+
+# What we recommend
+
+* **Use the model as an early warning and a planning aid,** not as a replacement for measuring pH. It is accurate enough to flag runs that look unusual, but not accurate enough to replace the lab.
+* **Have engineering review the manufacturing flow reading first.** It is the strongest signal we found. Understanding why it behaves the way it does would give the regulators the clearest answer to "what drives pH."
+* **Confirm the meaning of the special values** (minus 100 flow, zero hydraulic pressures) and tell us if we read them wrong.
+* **Start collecting dates and batch order,** and keep the brand code complete.
+* **Re-check the model every quarter** against measured pH.
+
+# A short glossary
+
+| Term | What it means here |
+|:--|:----------------------------------|
+| pH | A measure of acidity. Lower is more acidic. In our data it ranges from about 7.9 to 9.4. |
+| Prediction | Our estimate of the pH of a run before or without measuring it. |
+| Typical error (RMSE) | The size of a typical miss, in pH units. The lower, the better. |
+| Practice exam (cross validation) | Hiding part of the past data, training on the rest, and checking predictions against the hidden part. Repeated many times. |
+| Final exam (hold out) | One fifth of the past runs locked away until the very end and used only once. |
+| Decision tree | A flowchart of yes or no questions about the readings that ends in a predicted pH. |
+| Combination (ensemble) | Averaging the answers of several methods. |
+| Imputation | Filling in a blank reading using the most similar past runs. |
+
+# Who did what
+
+| Team member | Contribution |
+|:--|:-----------------------------------|
+| Umais Siddiqui | Data audit, handling of missing values, fair testing setup, final model fit, Excel workbook, assembly of both reports |
+| David Greer | Straight line methods, checks on the errors, side by side method comparisons |
+| Pascal Tafo | Curve following methods, investigation of odd values in the data |
+| Jonathan Cruz | Decision tree methods, the combination idea, factor importance and the charts of how pH responds |
+
+The full technical details, code and model comparisons are in our companion document,
+`project2.Rmd`. If anything in this report is unclear, any of the four of us is happy to walk through it.

@@ -9,19 +9,69 @@ output:
     toc_depth: 2
     number_sections: false
     self_contained: true
+    css: non_technical_report.css
   word_document:
     toc: true
     toc_depth: 2
+    reference_docx: non_technical_report_reference.docx
+    pandoc_args: ["--include-before-body=non_technical_report_pagebreak.xml"]
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: false
+    latex_engine: xelatex
+geometry: margin=1in
+fontsize: 11pt
+mainfont: Calibri
+sansfont: Calibri
+header-includes:
+  - \usepackage{xcolor}
+  - \definecolor{reportnavy}{HTML}{173653}
+  - \definecolor{reportteal}{HTML}{147D83}
+  - |
+    \makeatletter
+    \providecommand{\subtitle}[1]{\gdef\reportsubtitle{#1}}
+    \newcommand{\reportspace}[1]{%
+      \par\ifdim\dimexpr\pagegoal-\pagetotal\relax<#1\relax\newpage\fi
+    }
+    \renewcommand{\maketitle}{%
+      \begin{titlepage}
+      \sffamily
+      \raggedright
+      \color{reportnavy}
+      {\large\bfseries ABC BEVERAGE \quad | \quad LEADERSHIP REPORT\par}
+      \vspace{1.4cm}
+      {\color{reportteal}\rule{\textwidth}{2pt}\par}
+      \vspace{3cm}
+      {\fontsize{36}{43}\selectfont\bfseries \@title\par}
+      \vspace{0.8cm}
+      {\Large \reportsubtitle\par}
+      \vfill
+      {\small\bfseries PREPARED BY\par}
+      \vspace{0.3cm}
+      {\large \@author\par}
+      \vspace{0.8cm}
+      {\large \@date\par}
+      \vspace{1cm}
+      {\color{reportteal}\rule{\textwidth}{2pt}\par}
+      \end{titlepage}
+    }
+    \makeatother
 ---
 
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
-                      fig.width = 8, fig.height = 4.2, fig.align = "center", dpi = 150)
+                      fig.width = 6.5, fig.height = 4.2, out.width = "100%",
+                      fig.align = "center", dpi = 150)
 library(dplyr); library(ggplot2); library(knitr); library(tidyr)
 r <- readRDS("results_for_report.rds")
 pal <- c("#1F4E79", "#C55A11", "#2E8B57", "#7F7F7F")
 theme_set(theme_minimal(base_size = 12) +
-            theme(plot.title = element_text(face = "bold"), panel.grid.minor = element_blank()))
+            theme(plot.title = element_text(face = "bold", colour = "#173653"),
+                  plot.subtitle = element_text(colour = "#536777"),
+                  plot.title.position = "plot",
+                  panel.grid.minor = element_blank(),
+                  panel.grid.major = element_line(colour = "#E5EBEF")))
 
 ho <- r$ho_tbl; cv <- r$cv_tbl
 final_rmse <- ho$`Hold out RMSE`[ho$Model == r$lead]
@@ -121,23 +171,19 @@ There is a subtle trap here that we were careful to avoid. If you fill in blanks
 the data, and then test your model on the same data, the test is secretly easier than real life.
 We did the filling separately inside each practice round, so the testing stayed honest.
 
+```{=openxml}
+<w:p><w:r><w:br w:type="page"/></w:r></w:p>
+```
+
 ## Step 3: Setting up a fair competition
 
 We tried **eleven** methods, in three broad families, and we wanted each to get a fair shot.
 
-```{r family-table}
-fam <- data.frame(
-  Family = c("Straight line methods", "Curve following methods", "Decision tree methods"),
-  `Methods we tried` = c("Ordinary regression, partial least squares, elastic net",
-                         "Splines (MARS), support vector machine, nearest neighbors, neural network",
-                         "Single decision tree, random forest, gradient boosting, Cubist"),
-  `The idea in plain words` = c(
-    "Assume each measurement pushes pH up or down by a fixed amount. Easy to explain and audit.",
-    "Allow the effect of a measurement to bend, flatten or change depending on other measurements.",
-    "Ask a series of yes or no questions about the readings, like a flowchart, and combine many flowcharts."),
-  check.names = FALSE)
-kable(fam)
-```
+| Family | Methods we tried | The idea in plain words |
+|:-------------------------|:-----------------------------------------|:---------------------------------------------|
+| Straight line methods | Ordinary regression, partial least squares, elastic net | Assume each measurement pushes pH up or down by a fixed amount. Easy to explain and audit. |
+| Curve following methods | Splines (MARS), support vector machine, nearest neighbors, neural network | Allow the effect of a measurement to bend, flatten or change depending on other measurements. |
+| Decision tree methods | Single decision tree, random forest, gradient boosting, Cubist | Ask a series of yes or no questions about the readings, like a flowchart, and combine many flowcharts. |
 
 To keep the competition fair we used two safeguards.
 
@@ -167,6 +213,7 @@ ggplot(ho_plot, aes(reorder(Label, -`Hold out RMSE`), `Hold out RMSE`, fill = Fa
                                "Decision tree" = pal[1], "Combined (average of top 3)" = pal[2])) +
   scale_y_continuous(expand = expansion(mult = c(0, .12))) +
   labs(title = "Typical error on the final exam (in pH units)", x = NULL, y = "Typical error, lower is better", fill = NULL) +
+  guides(fill = guide_legend(nrow = 2, byrow = TRUE)) +
   theme(legend.position = "bottom")
 ```
 
@@ -184,7 +231,7 @@ are harder to explain to regulators and harder to maintain.
 
 The best single method was **`r r$best_single`**. We also tested a simple **combination: take the
 three best tree methods (`r paste(r$top3, collapse = ", ")`) and average their predictions.** Think of it as asking three experienced
-operators and taking the middle of their answers. Where one is a bit high, another is often a bit
+operators and taking the average of their answers. Where one is a bit high, another is often a bit
 low, and the errors partly cancel.
 
 `r ens_text`
@@ -196,7 +243,7 @@ d <- r$d
 ggplot(d, aes(Predicted, Observed)) +
   geom_point(alpha = .45, colour = pal[1]) +
   geom_abline(slope = 1, intercept = 0, colour = pal[2], linewidth = 1) +
-  labs(title = "Predicted pH versus actual pH, on runs the model never saw",
+  labs(title = "Predicted versus actual pH on unseen runs",
        subtitle = "Points on the orange line would be perfect predictions",
        x = "Predicted pH", y = "Actual pH")
 ```
@@ -218,7 +265,7 @@ top <- head(r$avg_rank, 10)
 ggplot(top, aes(reorder(nice(Variable), `Mean score`), `Mean score`)) +
   geom_col(fill = pal[1]) + coord_flip() +
   labs(title = "The ten readings the models rely on most",
-       subtitle = "Scores averaged across three models, scaled so the strongest single reading in each model equals 100",
+       subtitle = "Scores averaged across three models;\neach model's strongest reading scores 100",
        x = NULL, y = "Relative importance")
 ```
 
@@ -236,15 +283,24 @@ Brand matters because brand C runs a little more acidic on average than the othe
 For the six most important readings that are not brand, we asked the model: if we slide this one
 reading from low to high while leaving everything else as it was, what happens to the predicted pH?
 
-```{r pdp, fig.height=6}
+```{r pdp, fig.height=7}
 pd <- r$pdp_df %>% mutate(Label = nice(Variable))
 ggplot(pd, aes(Value, PH)) +
   geom_line(colour = pal[1], linewidth = 1) +
-  facet_wrap(~ Label, scales = "free_x", labeller = label_wrap_gen(24)) +
-  labs(title = "Average predicted pH as one reading is moved across its usual range",
+  facet_wrap(~ Label, ncol = 2, scales = "free_x", labeller = label_wrap_gen(24)) +
+  labs(title = "How predicted pH changes with each reading",
        subtitle = "Each panel covers the middle 96 percent of that reading in the historical data",
        x = "Reading, in its original units", y = "Predicted pH") +
-  theme(strip.text = element_text(size = 9))
+  theme(strip.text = element_text(size = 9),
+        panel.spacing.x = grid::unit(2, "lines"))
+```
+
+```{=latex}
+\reportspace{2.7in}
+```
+
+```{=openxml}
+<w:p><w:r><w:br w:type="page"/></w:r></w:p>
 ```
 
 ```{r pdp-table}
@@ -281,9 +337,11 @@ ggplot(data.frame(pH = c(r$y_all, tp), Group = rep(c("Past runs (actual pH)", "T
        aes(pH, fill = Group)) +
   geom_density(alpha = .5) +
   scale_fill_manual(values = pal[1:2]) +
-  labs(title = "Predicted pH for the new runs compared with what we have seen before", y = "Share of runs", fill = NULL) +
+  labs(title = "Predicted pH compared with past runs", y = "Density", fill = NULL) +
   theme(legend.position = "bottom")
 ```
+
+The height of each curve shows where runs are concentrated; it is not a percentage.
 
 The predictions fall between `r sprintf("%.2f", min(tp))` and `r sprintf("%.2f", max(tp))`, with an average of
 `r sprintf("%.2f", mean(tp))`, which sits comfortably inside the historical range. They are somewhat
@@ -321,7 +379,7 @@ We want leadership to hear the limits from us rather than discover them later.
 # A short glossary
 
 | Term | What it means here |
-|:--|:----------------------------------|
+|:-----------------------|:---------------------------------------------|
 | pH | A measure of acidity. Lower is more acidic. In our data it ranges from about 7.9 to 9.4. |
 | Prediction | Our estimate of the pH of a run before or without measuring it. |
 | Typical error (RMSE) | The size of a typical miss, in pH units. The lower, the better. |
@@ -331,10 +389,14 @@ We want leadership to hear the limits from us rather than discover them later.
 | Combination (ensemble) | Averaging the answers of several methods. |
 | Imputation | Filling in a blank reading using the most similar past runs. |
 
+```{=latex}
+\reportspace{2.5in}
+```
+
 # Who did what
 
 | Team member | Contribution |
-|:--|:-----------------------------------|
+|:-----------------------|:---------------------------------------------|
 | Umais Siddiqui | Data audit, handling of missing values, fair testing setup, final model fit, Excel workbook, assembly of both reports |
 | David Greer | Straight line methods, checks on the errors, side by side method comparisons |
 | Pascal Tafo | Curve following methods, investigation of odd values in the data |

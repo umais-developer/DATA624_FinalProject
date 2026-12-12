@@ -3,14 +3,14 @@ title: 'Project 2: Predicting Beverage pH at ABC Beverage'
 author: "Umais Siddiqui, David Greer, Pascal Hermann Kouogang Tafo and Jonathan Cruz"
 date: "December 12, 2026"
 output:
-  pdf_document:
-    toc: true
   html_document:
     toc: true
     toc_float: true
     number_sections: true
     code_folding: hide
     df_print: paged
+  pdf_document:
+    toc: true
 header-includes:
   - \usepackage{fvextra}
   - \fvset{breaklines=true,breakanywhere=true}
@@ -93,9 +93,22 @@ final recommendation before anything was written to Excel.
 
 # Data
 
+The training and test workbooks are downloaded from the project's GitHub repository
+when this report is rendered.
+
 ```{r load}
-raw_train <- as.data.frame(read_excel("TrainingData.xlsx"))
-raw_test  <- as.data.frame(read_excel("TestData.xlsx"))
+read_github_excel <- function(filename) {
+  url <- paste0("https://raw.githubusercontent.com/umais-developer/DATA624_FinalProject/main/", filename)
+  path <- tempfile(fileext = ".xlsx")
+  on.exit(unlink(path))
+  if (download.file(url, path, mode = "wb", quiet = TRUE) != 0) {
+    stop("Failed to download ", url)
+  }
+  as.data.frame(read_excel(path))
+}
+
+raw_train <- read_github_excel("TrainingData.xlsx")
+raw_test  <- read_github_excel("TestData.xlsx")
 
 # R friendly column names (spaces become dots). The meaning is unchanged.
 names(raw_train) <- make.names(names(raw_train))

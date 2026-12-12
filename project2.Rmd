@@ -1,6 +1,6 @@
 ---
 title: 'Project 2: Predicting Beverage pH at ABC Beverage'
-author: "Umais Siddiqui, David Greer, Pascal Tafo and Jonathan Cruz"
+author: "Umais Siddiqui, David Greer, Pascal Hermann Kouogang Tafo and Jonathan Cruz"
 date: "December 12, 2026"
 output:
   pdf_document:
@@ -75,7 +75,7 @@ looked like this.
 |:--|:----------------------------|
 | Umais Siddiqui | Data audit, missing value strategy, pipeline design, holdout scheme, Excel deliverable |
 | David Greer | Linear family: ordinary least squares, partial least squares, elastic net; residual diagnostics |
-| Pascal Tafo | Non linear family: MARS, support vector machine, k nearest neighbors, neural network |
+| Pascal Hermann Kouogang Tafo | Non linear family: MARS, support vector machine, k nearest neighbors, neural network |
 | Jonathan Cruz | Tree and rule family: CART, random forest, gradient boosting, Cubist; variable importance and partial dependence |
 
 All four of us reviewed every section, argued about the selection criteria together (the

@@ -2,19 +2,19 @@
 title: "Predicting the pH of Our Beverages"
 subtitle: "A plain language report for ABC Beverage leadership"
 author: "Umais Siddiqui, David Greer, Pascal Tafo and Jonathan Cruz"
-date: "`r format(Sys.Date(), '%B %d, %Y')`"
+date: "December 12, 2026"
 output:
+  word_document:
+    toc: true
+    toc_depth: 2
+    reference_docx: non_technical_report_reference.docx
+    pandoc_args: ["--include-before-body=non_technical_report_pagebreak.xml"]
   html_document:
     toc: true
     toc_depth: 2
     number_sections: false
     self_contained: true
     css: non_technical_report.css
-  word_document:
-    toc: true
-    toc_depth: 2
-    reference_docx: non_technical_report_reference.docx
-    pandoc_args: ["--include-before-body=non_technical_report_pagebreak.xml"]
   pdf_document:
     toc: true
     toc_depth: 2
@@ -87,6 +87,7 @@ ens_text <- if (r$use_ensemble) paste0("The combination was about ", round(100 *
   paste0("The combination did not beat the best single method by enough to justify the extra complexity, so **", r$best_single, " is our final approach**.")
 
 friendly <- c(Mnf.Flow = "Manufacturing flow reading (Mnf Flow)",
+              MnfFlowOff = "Manufacturing flow on/off",
               Balling.Lvl = "Sugar level reading (Balling Lvl)",
               Oxygen.Filler = "Oxygen at the filler",
               Alch.Rel = "Alcohol release reading (Alch Rel)",
@@ -105,6 +106,9 @@ friendly <- c(Mnf.Flow = "Manufacturing flow reading (Mnf Flow)",
               Fill.Pressure = "Fill pressure", Carb.Volume = "Carbonation volume")
 nice <- function(v) ifelse(v %in% names(friendly), friendly[v], gsub("\\.", " ", v))
 ```
+
+**Reports on RPubs:** [Leadership report](https://rpubs.com/umaisabdullah/project2_nontechnical_report) |
+[Technical report](https://rpubs.com/umaisabdullah/DATA624_Project2)
 
 # The short version
 
@@ -261,7 +265,7 @@ Regulators asked specifically about the *factors* behind pH. To answer that fair
 checked which readings three different models leaned on most, and we only trust the factors on which they agree.
 
 ```{r importance, fig.height=5.5}
-top <- head(r$avg_rank, 10)
+top <- r$avg_rank %>% arrange(desc(`Mean score`)) %>% head(10)
 ggplot(top, aes(reorder(nice(Variable), `Mean score`), `Mean score`)) +
   geom_col(fill = pal[1]) + coord_flip() +
   labs(title = "The ten readings the models rely on most",
@@ -269,8 +273,8 @@ ggplot(top, aes(reorder(nice(Variable), `Mean score`), `Mean score`)) +
        x = NULL, y = "Relative importance")
 ```
 
-**The manufacturing flow reading dominates.** Its score is roughly double that of the next reading. This is the
-one place where we would point the engineering team first.
+**Manufacturing flow, both its level and whether it is running, is the dominant signal.**
+This is the one place where we would point the engineering team first.
 
 **A second tier of readings** (the sugar level reading, oxygen at the filler, the alcohol
 release reading, vacuum pressure, and which brand is being made) each contributes a smaller but real share.
@@ -307,7 +311,10 @@ ggplot(pd, aes(Value, PH)) +
 pd_sum <- r$pdp_df %>% group_by(Variable) %>%
   arrange(Value) %>%
   summarise(Low = first(PH), High = last(PH), Swing = max(PH) - min(PH)) %>%
-  mutate(Direction = ifelse(High > Low, "Higher reading, higher pH", "Higher reading, lower pH"),
+  mutate(Direction = case_when(
+           abs(High - Low) < 0.02 ~ "Little overall change",
+           High > Low ~ "Higher reading, higher pH",
+           TRUE ~ "Higher reading, lower pH"),
          Reading = nice(Variable)) %>%
   arrange(desc(Swing))
 kable(pd_sum %>% transmute(Reading, `Overall pattern` = Direction,
@@ -402,5 +409,6 @@ We want leadership to hear the limits from us rather than discover them later.
 | Pascal Tafo | Curve following methods, investigation of odd values in the data |
 | Jonathan Cruz | Decision tree methods, the combination idea, factor importance and the charts of how pH responds |
 
-The full technical details, code and model comparisons are in our companion document,
-`project2.Rmd`. If anything in this report is unclear, any of the four of us is happy to walk through it.
+The full technical details, code and model comparisons are in our
+[technical report on RPubs](https://rpubs.com/umaisabdullah/DATA624_Project2).
+If anything in this report is unclear, any of the four of us is happy to walk through it.

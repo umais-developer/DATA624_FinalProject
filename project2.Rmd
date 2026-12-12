@@ -1,21 +1,25 @@
 ---
 title: 'Project 2: Predicting Beverage pH at ABC Beverage'
 author: "Umais Siddiqui, David Greer, Pascal Tafo and Jonathan Cruz"
-date: "`r format(Sys.Date(), '%B %d, %Y')`"
+date: "December 12, 2026"
 output:
+  pdf_document:
+    toc: true
   html_document:
     toc: true
     toc_float: true
     number_sections: true
     code_folding: hide
     df_print: paged
-  pdf_document:
-    toc: true
+header-includes:
+  - \usepackage{fvextra}
+  - \fvset{breaklines=true,breakanywhere=true}
 ---
 
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
-                      fig.width = 9, fig.height = 4.8, fig.align = "center")
+                      fig.width = if (knitr::is_latex_output()) 6.5 else 9,
+                      fig.height = 4.8, fig.align = "center", out.width = "100%")
 
 suppressPackageStartupMessages({
   library(readxl)
@@ -41,14 +45,16 @@ theme_set(theme_minimal(base_size = 12) +
                   panel.grid.minor = element_blank()))
 pal <- c("#1F4E79", "#C55A11", "#2E8B57", "#7F7F7F", "#8E44AD")
 
-# Parallel back end. Resampling is the slow part of this project, so we
-# spread the folds over the cores we have, leaving two free.
-n_cores <- max(1, parallel::detectCores() - 2)
+# Limit parallel workers so rendering is suitable for a shared machine.
+n_cores <- min(2, max(1, parallel::detectCores() - 2))
 cl <- makeCluster(n_cores)
 registerDoParallel(cl)
 ```
 
-### RPubs URL: *to be added after publishing* (https://rpubs.com/umaisabdullah/DATA624_Project2)
+### Reports on RPubs
+
+* [Technical report](https://rpubs.com/umaisabdullah/DATA624_Project2)
+* [Leadership report](https://rpubs.com/umaisabdullah/project2_nontechnical_report)
 
 # Introduction and Team Plan
 
@@ -80,7 +86,7 @@ final recommendation before anything was written to Excel.
 
 1. A data audit: what is missing, what looks odd, and what we decided to do about it.
 2. Exploratory analysis of pH and its candidate predictors.
-3. Eleven candidate models from five model families, all tuned with the same resampling folds so they are fairly comparable.
+3. Eleven candidate models from three model families, all tuned with the same resampling folds so they are fairly comparable.
 4. A held out check of every model, a simple ensemble, and a documented choice of the final approach.
 5. Which process factors matter most and how pH responds to them.
 6. Predictions for the 267 test runs, written to Excel.
@@ -136,6 +142,7 @@ ggplot(miss_tbl %>% filter(Variable != "PH"),
 ```{r missing-table}
 kable(miss_tbl %>% filter(Variable %in% c("MFR", "Brand.Code", "Filler.Speed", "PC.Volume", "PSC.CO2", "PH")),
       col.names = c("Variable", "Train n", "Test n", "Train %", "Test %"),
+      row.names = FALSE,
       caption = "Largest gaps (full list is plotted above)") %>%
   kable_styling(full_width = FALSE)
 ```
@@ -254,8 +261,9 @@ train %>%
   ggplot(aes(Value, PH)) +
   geom_point(alpha = .15, colour = pal[1], size = .8) +
   geom_smooth(method = "loess", se = FALSE, colour = pal[2], formula = y ~ x) +
-  facet_wrap(~ Variable, scales = "free_x") +
-  labs(title = "pH against six leading candidates, with a loess smoother", x = NULL, y = "pH")
+  facet_wrap(~ Variable, ncol = 2, scales = "free_x") +
+  labs(title = "pH against six leading candidates, with a loess smoother", x = NULL, y = "pH") +
+  theme(panel.spacing.x = grid::unit(2, "lines"))
 ```
 
 Several of these panels are visibly not straight lines. `Mnf.Flow` shows the two regimes
@@ -266,7 +274,7 @@ miss.
 
 ## Collinearity
 
-```{r corrplot, fig.height=7.5, fig.width=7.5}
+```{r corrplot, fig.height=6.5, fig.width=6.5}
 cm <- cor(train[num_pred], use = "pairwise.complete.obs")
 corrplot(cm, method = "color", type = "lower", order = "hclust",
          tl.cex = .6, tl.col = "black", col = colorRampPalette(c(pal[2], "white", pal[1]))(200))
@@ -348,7 +356,8 @@ cont_cols <- setdiff(names(X_tr), c(grep("^Brand", names(X_tr), value = TRUE), "
 cc <- cor(X_tr[cont_cols], use = "pairwise.complete.obs")
 drop_corr <- cont_cols[findCorrelation(cc, cutoff = 0.90, exact = TRUE)]
 lin_cols  <- setdiff(names(X_tr), drop_corr)
-cat("Dropped for the plain linear model:", paste(drop_corr, collapse = ", "), "\n")
+cat(paste(strwrap(paste("Dropped for the plain linear model:",
+                        paste(drop_corr, collapse = ", ")), width = 70), collapse = "\n"), "\n")
 cat("Columns kept:", length(lin_cols), "of", ncol(X_tr), "\n")
 ```
 
@@ -538,7 +547,7 @@ kable(paired_tbl, caption = "Paired comparisons among the four best models (a ne
 
 A note of caution that the whole team agreed on: repeated cross validation resamples
 overlap, so these p values are a bit optimistic. We treat them as supporting evidence and
-not as proof. We rely more on the hold out set, which is genuinely untouched.
+not as proof. We also check the hold out set, which was not used for tuning.
 
 ## Hold out check
 
@@ -579,8 +588,8 @@ ggplot(ho_tbl %>% filter(!is.na(`CV RMSE`)), aes(`CV RMSE`, `Hold out RMSE`, lab
 ```
 
 The hold out scores line up closely with the cross validation scores. That matters
-because it tells us the tuning did not overfit the folds and that the numbers in this
-report are a fair preview of how the model would do on new runs.
+because it suggests the tuning did not substantially overfit the folds, although the
+final approach is also chosen using the hold out results below.
 
 # Choosing the Final Approach
 
@@ -612,7 +621,7 @@ final_members <- if (use_ensemble) top3 else best_single
 David checked whether the winning model's errors behave. If they have structure, there is
 still signal left to capture.
 
-```{r diag, fig.height=4.5}
+```{r diag, fig.height=7}
 lead <- if (use_ensemble) "Ensemble" else best_single
 d <- data.frame(Observed = y_ho, Predicted = pred_ho[, lead])
 d$Residual <- d$Observed - d$Predicted
@@ -628,7 +637,7 @@ g2 <- ggplot(d, aes(Predicted, Residual)) +
   labs(title = "Residuals vs predicted")
 g3 <- ggplot(d, aes(sample = Residual)) + stat_qq(colour = pal[1], alpha = .5) +
   stat_qq_line(colour = pal[2]) + labs(title = "Residual Q-Q plot")
-g1 + g2 + g3
+(g1 + g2) / g3
 ```
 
 ```{r diag-stats}
@@ -680,7 +689,7 @@ kable(avg_rank %>% head(12) %>% mutate(`Mean rank` = round(`Mean rank`, 1), `Mea
 tv <- head(avg_rank$Variable, 5)
 ```
 
-The consensus leaders are `r paste(tv[1:4], collapse = ", ")` and `r tv[5]`, and `Mnf.Flow` stands well apart from everything else, with a mean importance score roughly double that of the second place variable. The three models
+The consensus leaders are `r paste(tv[1:4], collapse = ", ")` and `r tv[5]`. Manufacturing flow, both its level (`Mnf.Flow`) and whether it is running (`MnfFlowOff`), is the dominant signal. The three models
 agree on most of the top group even though they use the importance measure in different
 ways (rule usage for Cubist, impurity reduction for the forest, relative influence for the
 boosted trees). That agreement is reassuring.
@@ -711,9 +720,10 @@ pdp_one <- function(v) {
 pdp_df <- bind_rows(lapply(pdp_vars, pdp_one))
 ggplot(pdp_df, aes(Value, PH)) +
   geom_line(colour = pal[1], linewidth = 1) +
-  facet_wrap(~ Variable, scales = "free_x") +
+  facet_wrap(~ Variable, ncol = 2, scales = "free_x") +
   labs(title = paste("Partial dependence of predicted pH, model:", best_single),
-       x = NULL, y = "Average predicted pH")
+       x = NULL, y = "Average predicted pH") +
+  theme(panel.spacing.x = grid::unit(2, "lines"))
 ```
 
 These shapes are the visual proof of why the linear models lost. Several curves are
@@ -884,6 +894,9 @@ saveRDS(results, "results_for_report.rds")
 
 # Limitations We Want to Be Upfront About
 
+* **A narrow selection margin.** The ensemble beat Cubist by only about 1 percent on the hold out set, which was used both to select the final approach and to report its performance; the apparent improvement may reflect sampling noise, and the reported performance may be optimistic.
+* **Uncertainty band coverage.** The reported hold out coverage is calculated on the same residuals used to construct the band, so it is not an independent coverage check.
+* **Tuning grid boundaries.** The selected PLS components, random forest `mtry`, GBM tree count and depth, and Cubist committees all reached the upper edge of their grids; better settings may lie beyond the values tested.
 * **The data is historical and observational.** The model finds patterns that held in the past. Where we say a factor "matters", we mean it helps predict pH, not that moving it will move pH by the amount in the plot.
 * **Unknown brand and missing inputs.** About 4.7 percent of training rows and 3 percent of test rows have no brand, and `MFR` is missing in a notable share of rows. We imputed numeric gaps from similar runs, which is reasonable but not free of error. The predictions for runs with several missing inputs deserve less trust.
 * **Unexplained sentinel values.** We interpreted `Mnf.Flow = -100` and the exact zeros in the hydraulic pressures as "off or not measured" based on the data alone. Engineering should confirm that reading. If we have it wrong, a better encoding might improve the model further.
